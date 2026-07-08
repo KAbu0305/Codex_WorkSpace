@@ -1,0 +1,84 @@
+RKNN FastestDet result.png 差异分析与优化报告
+
+目标文件：
+- 远程脚本：/home/cat/RemoteSensing/rknn_fastestdet_eval.py
+- 对照脚本：/home/cat/RemoteSensing/gemini/test01.py
+- 模型：/home/cat/RemoteSensing/FastestDet.rknn
+- 测试图片：/home/cat/RemoteSensing/dataset/val/000004.jpg
+
+对比过程：
+1. 只读取并运行了用户指定的 ./gemini/test01.py。
+2. 固定同一张图片、同一个 RKNN 模型、同一个 NMS 阈值 0.45、同一个 NPU core 0。
+3. 先使用 0.90 阈值排除低置信度大框干扰，再使用 0.80 阈值观察主要预测框。
+4. 使用像素级比较检查两张 result.png 是否完全一致。
+
+优化前现象：
+- 0.90 阈值下，test01.py 输出 2 个高置信框，当前脚本输出 10 个框。
+- 这说明差异不只是画框样式，而是预测框回归和置信度解析本身已经错位。
+- 完整验证集评估曾得到 mAP@0.50=0.0000、Recall@0.50=0.0026，明显不合理。
+
+根本原因：
+FastestDet.rknn 的实际输出 shape 是：
+  (1, 15, 22, 22)
+
+去掉 batch 后为：
+  (15, 22, 22)
+
+这是 NCHW 布局，其中：
+- C = 15 = 5 + 10 类
+- H = 22
+- W = 22
+
+原脚本的自动布局判断不够严格，把 (15, 22, 22) 误判成了 HWC。
+因此后处理实际按：
+  H = 15, W = 22, C = 22
+来解码。
+
+这个错误会导致：
+1. objectness、bbox regression、class confidence 的通道切分错位。
+2. preg[..., 1:5] 不再是真正的回归通道，而混入了空间维度数据。
+3. 网格高度从 22 被误用为 15，中心点回归公式中的 grid 也错。
+4. 置信度分布异常，高阈值下仍产生多余高置信框。
+5. mAP/Recall 评估使用了错误预测框，导致精度几乎为 0。
+
+已做优化：
+1. 修正 RKNN 输出布局判断：
+   只要第一维看起来像通道数，即 shape[0] >= 6 且 shape[0] <= shape[1], shape[2]，
+   就按 NCHW 转为 HWC。
+
+2. 将可视化的 NMS 改为 torchvision batched_nms 风格的类别偏移 NMS，
+   与 test01.py 的行为一致。
+
+3. 画框时不再提前裁剪坐标，保持与 FastestDet 官方 test.py/test01.py 的可视化行为一致。
+
+修复后验证结果：
+- 0.90 阈值：
+  test01.py 输出 2 个框，修复后脚本输出 2 个框。
+  两张 result.png 像素级比较：
+  diff_pixels = 0
+  max_abs_diff = 0
+  mean_abs_diff = 0.000000
+
+- 0.80 阈值：
+  test01.py 输出 8 个框，修复后脚本输出 8 个框。
+  两张 result.png 像素级比较：
+  diff_pixels = 0
+  max_abs_diff = 0
+  mean_abs_diff = 0.000000
+
+- 0.65 阈值：
+  test01.py 输出 20 个框，修复后脚本输出 20 个框。
+  两张 result.png 像素级比较：
+  diff_pixels = 0
+  max_abs_diff = 0
+  mean_abs_diff = 0.000000
+
+修复后完整验证集精度：
+- Images: 130
+- Overall mAP@0.50: 0.3653
+- Overall Recall@0.50: 0.5351
+- Micro Recall@0.50: 0.5023
+
+结论：
+差异的核心原因是 RKNN 输出张量布局被误判，导致 FastestDet 后处理把通道维和空间维混用，预测框回归坐标和类别置信度都错误。
+修正输出布局判断后，当前脚本在 0.90、0.80、0.65 阈值下生成的 result.png 与 test01.py 完全一致，同时 mAP/Recall 恢复到合理范围。
