@@ -3,10 +3,11 @@ import unittest
 
 import numpy as np
 
-from rknn_fastestdet_eval import (
+from rknn_fastestdet_fpseval import (
     batched_nms_np,
     compute_map_recall_at_iou,
     fastestdet_postprocess_numpy,
+    parse_args,
 )
 
 
@@ -55,6 +56,19 @@ class FastestDetEvalTests(unittest.TestCase):
         self.assertTrue(
             math.isclose(metrics["per_class"][0]["recall"], 1.0, rel_tol=1e-6)
         )
+
+    def test_parser_defaults_to_fp16_stream_benchmark(self):
+        args = parse_args([])
+
+        self.assertEqual(args.mode, "stream")
+        self.assertEqual(args.rknn, "./FastestDet_FP16.rknn")
+        self.assertEqual(args.num_cores, 3)
+
+    def test_eval_shortcut_still_selects_eval_mode(self):
+        args = parse_args(["--eval"])
+        mode = "eval" if args.eval else args.mode
+
+        self.assertEqual(mode, "eval")
 
 
 if __name__ == "__main__":

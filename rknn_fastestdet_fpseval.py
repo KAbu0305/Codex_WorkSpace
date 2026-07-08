@@ -3,14 +3,19 @@
 
 import argparse
 import math
+import multiprocessing as mp
 import os
+import queue
 import time
+import traceback
+from multiprocessing import shared_memory
 
 import numpy as np
 import yaml
 
 
 IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
+DROP_POLICY = "drop_oldest_keep_latest"
 
 
 def sigmoid_np(x):
@@ -518,40 +523,482 @@ def run_eval(args, inferencer, names, input_width, input_height, image_paths):
     print("Elapsed: %.2fs" % elapsed)
 
 
-def parse_args():
+def stream_producer_worker(
+    image_paths,
+    target_fps,
+    stream_frames,
+    input_width,
+    input_height,
+    rgb,
+    shm_names,
+    img_shape,
+    empty_queue,
+    full_queue,
+    producer_stats_queue,
+    num_workers,
+):
+    import cv2
+
+    try:
+        raw_images = []
+        for image_path in image_paths:
+            image = cv2.imread(image_path)
+            if image is not None:
+                raw_images.append((image_path, image))
+        if not raw_images:
+            raise RuntimeError("No readable images found for stream simulation.")
+
+        interval = 1.0 / target_fps
+        started_at = time.perf_counter()
+        dropped_frames = 0
+        max_queue_depth = 0
+
+        for frame_id in range(stream_frames):
+            scheduled_at = started_at + frame_id * interval
+            now = time.perf_counter()
+            if scheduled_at > now:
+                time.sleep(scheduled_at - now)
+
+            capture_ts = time.perf_counter()
+            slot_id = None
+
+            try:
+                slot_id = empty_queue.get_nowait()
+            except queue.Empty:
+                try:
+                    stale_item = full_queue.get_nowait()
+                    if stale_item is not None:
+                        # No free slot: discard the oldest queued frame and reuse its slot.
+                        slot_id = stale_item["idx"]
+                        dropped_frames += 1
+                except queue.Empty:
+                    dropped_frames += 1
+                    continue
+
+            image_path, image = raw_images[frame_id % len(raw_images)]
+            prep_start = time.perf_counter()
+            resized = cv2.resize(
+                image, (input_width, input_height), interpolation=cv2.INTER_LINEAR
+            )
+            if rgb:
+                resized = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+
+            shm = shared_memory.SharedMemory(name=shm_names[slot_id])
+            shm_array = np.ndarray(img_shape, dtype=np.uint8, buffer=shm.buf)
+            shm_array[0] = resized
+            shm.close()
+            prep_end = time.perf_counter()
+
+            full_queue.put(
+                {
+                    "idx": slot_id,
+                    "frame_id": frame_id,
+                    "capture_ts": capture_ts,
+                    "prep_start": prep_start,
+                    "prep_end": prep_end,
+                    "path": image_path,
+                }
+            )
+            try:
+                max_queue_depth = max(max_queue_depth, full_queue.qsize())
+            except NotImplementedError:
+                max_queue_depth = 0
+
+        for _ in range(num_workers):
+            full_queue.put(None)
+
+        producer_stats_queue.put(
+            {
+                "input_frames": stream_frames,
+                "dropped_frames": dropped_frames,
+                "producer_elapsed_sec": time.perf_counter() - started_at,
+                "max_queue_depth": max_queue_depth,
+                "preloaded_frames": len(raw_images),
+            }
+        )
+    except Exception:
+        producer_stats_queue.put({"error": traceback.format_exc()})
+        for _ in range(num_workers):
+            full_queue.put(None)
+
+
+def stream_inference_worker(
+    model_path,
+    core_id,
+    shm_names,
+    img_shape,
+    empty_queue,
+    full_queue,
+    output_queue,
+    pass_through,
+    warmup,
+):
+    try:
+        from rknnlite.api import RKNNLite
+
+        core_masks = {
+            0: RKNNLite.NPU_CORE_0,
+            1: RKNNLite.NPU_CORE_1,
+            2: RKNNLite.NPU_CORE_2,
+        }
+        rknn = RKNNLite()
+        ret = rknn.load_rknn(model_path)
+        if ret != 0:
+            raise RuntimeError("load_rknn failed: %s" % model_path)
+        ret = rknn.init_runtime(core_mask=core_masks[core_id])
+        if ret != 0:
+            raise RuntimeError("init_runtime failed on core %d" % core_id)
+
+        dummy = np.zeros(img_shape, dtype=np.uint8)
+        for _ in range(warmup):
+            if pass_through:
+                rknn.inference(inputs=[dummy], inputs_pass_through=[1])
+            else:
+                rknn.inference(inputs=[dummy])
+
+        while True:
+            item = full_queue.get()
+            if item is None:
+                output_queue.put(None)
+                break
+
+            slot_id = item["idx"]
+            shm = shared_memory.SharedMemory(name=shm_names[slot_id])
+            input_tensor = np.ndarray(img_shape, dtype=np.uint8, buffer=shm.buf)
+
+            infer_start = time.perf_counter()
+            if pass_through:
+                outputs = rknn.inference(inputs=[input_tensor], inputs_pass_through=[1])
+            else:
+                outputs = rknn.inference(inputs=[input_tensor])
+            infer_end = time.perf_counter()
+
+            shm.close()
+            empty_queue.put(slot_id)
+
+            item.update(
+                {
+                    "core_id": core_id,
+                    "infer_start": infer_start,
+                    "infer_end": infer_end,
+                    "outputs": outputs,
+                }
+            )
+            output_queue.put(item)
+
+        rknn.release()
+    except Exception:
+        output_queue.put({"error": traceback.format_exc(), "core_id": core_id})
+        output_queue.put(None)
+
+
+def stream_collector_worker(
+    output_queue,
+    stats_queue,
+    num_workers,
+    conf_thresh,
+    nms_thresh,
+    max_det,
+):
+    poison_count = 0
+    processed_frames = 0
+    first_capture_ts = None
+    last_post_end = None
+    latency_ms = []
+    prep_ms = []
+    infer_ms = []
+    post_ms = []
+    queue_wait_ms = []
+    core_counts = {}
+    total_detections = 0
+
+    try:
+        while True:
+            item = output_queue.get()
+            if item is None:
+                poison_count += 1
+                if poison_count >= num_workers:
+                    break
+                continue
+            if "error" in item:
+                raise RuntimeError(item["error"])
+
+            post_start = time.perf_counter()
+            dets = fastestdet_postprocess_numpy(
+                item["outputs"],
+                conf_thresh=conf_thresh,
+                nms_thresh=nms_thresh,
+                max_det=max_det,
+            )
+            post_end = time.perf_counter()
+
+            if first_capture_ts is None:
+                first_capture_ts = item["capture_ts"]
+            last_post_end = post_end
+
+            processed_frames += 1
+            total_detections += int(dets.shape[0])
+            core_id = item["core_id"]
+            core_counts[core_id] = core_counts.get(core_id, 0) + 1
+            prep_ms.append((item["prep_end"] - item["prep_start"]) * 1000.0)
+            queue_wait_ms.append((item["infer_start"] - item["prep_end"]) * 1000.0)
+            infer_ms.append((item["infer_end"] - item["infer_start"]) * 1000.0)
+            post_ms.append((post_end - post_start) * 1000.0)
+            latency_ms.append((post_end - item["capture_ts"]) * 1000.0)
+
+        pipeline_time = (
+            max(last_post_end - first_capture_ts, 1e-9)
+            if processed_frames > 0
+            else 0.0
+        )
+        stats_queue.put(
+            {
+                "processed_frames": processed_frames,
+                "pipeline_time": pipeline_time,
+                "latency_ms": latency_ms,
+                "prep_ms": prep_ms,
+                "queue_wait_ms": queue_wait_ms,
+                "infer_ms": infer_ms,
+                "post_ms": post_ms,
+                "core_counts": core_counts,
+                "total_detections": total_detections,
+            }
+        )
+    except Exception:
+        stats_queue.put({"error": traceback.format_exc()})
+
+
+def percentile_np(values, percentile):
+    if not values:
+        return 0.0
+    return float(np.percentile(np.asarray(values, dtype=np.float32), percentile))
+
+
+def mean_np(values):
+    if not values:
+        return 0.0
+    return float(np.mean(np.asarray(values, dtype=np.float32)))
+
+
+def run_stream_simulation(args, model_path, input_width, input_height, image_paths):
+    if args.num_cores < 1 or args.num_cores > 3:
+        raise ValueError("--num-cores must be 1, 2, or 3")
+
+    if args.max_images > 0:
+        image_paths = image_paths[: args.max_images]
+    if not image_paths:
+        raise FileNotFoundError("No validation images found.")
+
+    ctx = mp.get_context("spawn")
+    img_shape = (1, input_height, input_width, 3)
+    bytes_per_img = int(np.prod(img_shape))
+    shm_pool = []
+    shm_names = []
+    producer = None
+    workers = []
+    collector = None
+
+    try:
+        for _ in range(args.queue_size):
+            shm = shared_memory.SharedMemory(create=True, size=bytes_per_img)
+            shm_pool.append(shm)
+            shm_names.append(shm.name)
+
+        empty_queue = ctx.Queue(maxsize=args.queue_size)
+        full_queue = ctx.Queue(maxsize=args.queue_size)
+        output_queue = ctx.Queue(maxsize=args.queue_size * 2)
+        producer_stats_queue = ctx.Queue(maxsize=1)
+        stats_queue = ctx.Queue(maxsize=1)
+
+        for slot_id in range(args.queue_size):
+            empty_queue.put(slot_id)
+
+        collector = ctx.Process(
+            target=stream_collector_worker,
+            args=(
+                output_queue,
+                stats_queue,
+                args.num_cores,
+                args.vis_conf,
+                args.nms,
+                args.max_det,
+            ),
+        )
+        collector.start()
+
+        for core_id in range(args.num_cores):
+            worker = ctx.Process(
+                target=stream_inference_worker,
+                args=(
+                    model_path,
+                    core_id,
+                    shm_names,
+                    img_shape,
+                    empty_queue,
+                    full_queue,
+                    output_queue,
+                    args.pass_through,
+                    20,
+                ),
+            )
+            workers.append(worker)
+            worker.start()
+
+        producer = ctx.Process(
+            target=stream_producer_worker,
+            args=(
+                image_paths,
+                args.target_fps,
+                args.stream_frames,
+                input_width,
+                input_height,
+                args.rgb,
+                shm_names,
+                img_shape,
+                empty_queue,
+                full_queue,
+                producer_stats_queue,
+                args.num_cores,
+            ),
+        )
+        producer.start()
+
+        producer.join()
+        for worker in workers:
+            worker.join()
+
+        try:
+            producer_stats = producer_stats_queue.get(timeout=30)
+        except queue.Empty:
+            producer_stats = {"error": "producer did not report stats"}
+        try:
+            stats = stats_queue.get(timeout=30)
+        except queue.Empty:
+            stats = {"error": "collector did not report stats"}
+
+        collector.join(timeout=10)
+        if collector.is_alive():
+            collector.terminate()
+            collector.join()
+
+        if "error" in producer_stats:
+            raise RuntimeError(producer_stats["error"])
+        if "error" in stats:
+            raise RuntimeError(stats["error"])
+    finally:
+        for process in [producer] + workers + [collector]:
+            if process is not None and process.is_alive():
+                process.terminate()
+                process.join()
+        for shm in shm_pool:
+            try:
+                shm.close()
+                shm.unlink()
+            except FileNotFoundError:
+                pass
+
+    input_frames = int(producer_stats["input_frames"])
+    processed_frames = int(stats["processed_frames"])
+    dropped_frames = int(producer_stats["dropped_frames"])
+    producer_elapsed_sec = max(float(producer_stats["producer_elapsed_sec"]), 1e-9)
+    pipeline_time = max(float(stats["pipeline_time"]), 1e-9)
+    input_fps = input_frames / producer_elapsed_sec
+    processed_fps = processed_frames / pipeline_time
+    drop_rate = dropped_frames / float(input_frames) if input_frames > 0 else 0.0
+    can_keep_up = (
+        input_frames > 0
+        and dropped_frames == 0
+        and processed_frames == input_frames
+    )
+
+    print("\n%s" % ("=" * 64))
+    print("Parallel stream simulation result")
+    print("=" * 64)
+    print("target_fps: %.2f" % args.target_fps)
+    print("num_cores: %d" % args.num_cores)
+    print("preloaded_frames: %d" % int(producer_stats["preloaded_frames"]))
+    print("input_frames: %d" % input_frames)
+    print("processed_frames: %d" % processed_frames)
+    print("dropped_frames: %d" % dropped_frames)
+    print("drop_rate: %.4f" % drop_rate)
+    print("input_fps: %.2f" % input_fps)
+    print("processed_fps: %.2f" % processed_fps)
+    print("mean_latency_ms: %.2f" % mean_np(stats["latency_ms"]))
+    print("p50_latency_ms: %.2f" % percentile_np(stats["latency_ms"], 50))
+    print("p95_latency_ms: %.2f" % percentile_np(stats["latency_ms"], 95))
+    print("p99_latency_ms: %.2f" % percentile_np(stats["latency_ms"], 99))
+    print("mean_prep_ms: %.2f" % mean_np(stats["prep_ms"]))
+    print("mean_queue_wait_ms: %.2f" % mean_np(stats["queue_wait_ms"]))
+    print("mean_infer_ms: %.2f" % mean_np(stats["infer_ms"]))
+    print("mean_post_ms: %.2f" % mean_np(stats["post_ms"]))
+    print("max_queue_depth: %d" % int(producer_stats["max_queue_depth"]))
+    print("core_counts: %s" % stats["core_counts"])
+    print("total_detections: %d" % int(stats["total_detections"]))
+    print("drop_policy: %s" % DROP_POLICY)
+    print("can_keep_up: %s" % ("YES" if can_keep_up else "NO"))
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="FastestDet RKNNLite visualization and mAP/Recall evaluation"
     )
-    parser.add_argument("--mode", choices=["image", "eval", "both"], default=None)
+    parser.add_argument("--mode", choices=["image", "eval", "both", "stream"], default="stream")
+    # Select the run mode; stream is the default board benchmark path.
     parser.add_argument("--eval", action="store_true", help="Shortcut for --mode eval")
-    parser.add_argument("--rknn", "--model", dest="rknn", default="./FastestDet.rknn")
+    # Shortcut that forces eval mode for mAP/Recall validation.
+    parser.add_argument("--rknn", "--model", dest="rknn", default="./FastestDet_FP16.rknn")
+    # RKNN model path; FP16 is the default benchmark model.
     parser.add_argument("--yaml", default="./configs/NWPU.yaml")
+    # Dataset YAML path for validation list, class names, and input size.
     parser.add_argument("--names", default=None)
+    # Optional class-name file; falls back to DATASET.NAMES from YAML.
     parser.add_argument("--image", "--img", dest="image", default=None)
+    # Single image path for image mode; defaults to the first validation image.
     parser.add_argument("--result", default="./result.png")
+    # Output path for image-mode visualization.
     parser.add_argument("--val-list", default=None)
+    # Validation image list; each line is one image path and overrides data-dir scan.
     parser.add_argument("--data-dir", default="./dataset/val")
+    # Validation image directory used when val-list is not supplied or not found.
     parser.add_argument("--conf", type=float, default=0.001)
+    # Eval-mode confidence threshold, kept low for recall/mAP calculation.
     parser.add_argument("--vis-conf", type=float, default=0.65)
+    # Image/stream-mode confidence threshold for full detection postprocess.
     parser.add_argument("--nms", type=float, default=0.45)
+    # NMS IoU threshold used to suppress overlapping boxes.
     parser.add_argument("--iou", type=float, default=0.50)
+    # IoU threshold used by eval mode to match predictions with labels.
     parser.add_argument("--max-det", type=int, default=300)
+    # Maximum detections kept by postprocess for each frame.
     parser.add_argument("--eval-max-det", type=int, default=100)
+    # Maximum predictions per image considered by mAP/Recall evaluation.
     parser.add_argument("--max-images", type=int, default=0)
+    # Maximum validation images to load; 0 means no limit.
     parser.add_argument("--print-interval", type=int, default=20)
+    # Eval-mode progress print interval; 0 disables interval progress logs.
+    parser.add_argument("--target-fps", type=float, default=30.0)
+    # Stream-mode simulated sensor input FPS.
+    parser.add_argument("--stream-frames", type=int, default=300)
+    # Total simulated input frames; dataset images are replayed cyclically.
+    parser.add_argument("--queue-size", type=int, default=8)
+    # Stream queue/shared-memory pool size; full queues drop the oldest queued frame.
+    parser.add_argument("--num-cores", type=int, choices=[1, 2, 3], default=3)
+    # Number of parallel RKNNLite workers used by stream mode.
     parser.add_argument("--core-mask", choices=["auto", "0", "1", "2"], default="auto")
+    # NPU core selection for single-instance image/eval modes.
     parser.add_argument("--rgb", action="store_true", help="Convert BGR input to RGB")
+    # Convert OpenCV BGR input to RGB before inference.
     parser.add_argument(
         "--pass-through",
         action="store_true",
         help="Call RKNNLite inference with inputs_pass_through=[1]",
     )
-    return parser.parse_args()
-
+    # Use RKNNLite inputs_pass_through=[1] for models that require passthrough input.
+    return parser.parse_args(argv)
 
 def main():
     args = parse_args()
-    mode = args.mode or ("eval" if args.eval else "image")
+    mode = "eval" if args.eval else args.mode
 
     yaml_path = os.path.abspath(os.path.expanduser(args.yaml))
     config = load_yaml_config(yaml_path)
@@ -575,6 +1022,16 @@ def main():
     model_path = os.path.abspath(os.path.expanduser(args.rknn))
     if not os.path.exists(model_path):
         raise FileNotFoundError("RKNN model not found: %s" % model_path)
+
+    if mode == "stream":
+        run_stream_simulation(
+            args,
+            model_path,
+            config["input_width"],
+            config["input_height"],
+            image_paths,
+        )
+        return
 
     with RKNNLiteInferencer(model_path, core_mask=args.core_mask) as inferencer:
         if mode in ("image", "both"):
